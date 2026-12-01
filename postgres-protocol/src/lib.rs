@@ -17,8 +17,10 @@ use std::io;
 
 pub mod authentication;
 pub mod escape;
+#[cfg(feature = "software-crypto")]
 mod hex;
 pub mod message;
+#[cfg(feature = "software-crypto")]
 pub mod password;
 pub mod types;
 

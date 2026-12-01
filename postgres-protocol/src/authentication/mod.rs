@@ -1,5 +1,7 @@
 //! Authentication protocol support.
+#[cfg(feature = "software-crypto")]
 use crate::hex::LowerHexWrapper;
+#[cfg(feature = "software-crypto")]
 use md5::{Digest, Md5};
 
 pub mod sasl;
@@ -9,6 +11,7 @@ pub mod sasl;
 ///
 /// The resulting string should be sent back to the database in a
 /// `PasswordMessage` message.
+#[cfg(feature = "software-crypto")]
 #[inline]
 pub fn md5_hash(username: &[u8], password: &[u8], salt: [u8; 4]) -> String {
     let mut md5 = Md5::new();
@@ -20,7 +23,7 @@ pub fn md5_hash(username: &[u8], password: &[u8], salt: [u8; 4]) -> String {
     format!("md5{:x}", LowerHexWrapper(md5.finalize()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "software-crypto"))]
 mod test {
     use super::*;
 

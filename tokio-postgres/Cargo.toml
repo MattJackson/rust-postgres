@@ -24,6 +24,9 @@ all-features = true
 [features]
 default = ["runtime"]
 runtime = ["tokio/net", "tokio/time"]
+# The built-in SCRAM and MD5 implementations (postgres-protocol's software-crypto). Without it a
+# connection needs Config::scram_crypto_provider for SCRAM and MD5 is refused.
+software-crypto = ["postgres-protocol/software-crypto"]
 
 array-impls = ["postgres-types/array-impls"]
 with-bit-vec-0_6 = ["postgres-types/with-bit-vec-0_6"]
@@ -65,7 +68,6 @@ postgres-protocol = { version = "0.6.12", path = "../postgres-protocol" }
 postgres-types = { version = "0.2.14", path = "../postgres-types" }
 tokio = { version = "1.27", features = ["io-util"] }
 tokio-util = { version = "0.7", features = ["codec"] }
-rand = "0.10.0"
 whoami = "2.0.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

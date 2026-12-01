@@ -5,7 +5,6 @@ use crate::connect_socket::connect_socket;
 use crate::tls::MakeTlsConnect;
 use crate::{Client, Config, Connection, Error, SimpleQueryMessage, Socket};
 use futures_util::{FutureExt, Stream};
-use rand::seq::SliceRandom;
 use std::future::{self, Future};
 use std::pin::pin;
 use std::task::Poll;
@@ -46,7 +45,7 @@ where
 
     let mut indices = (0..num_hosts).collect::<Vec<_>>();
     if config.load_balance_hosts == LoadBalanceHosts::Random {
-        indices.shuffle(&mut rand::rng());
+        shuffle(&mut indices);
     }
 
     let mut error = None;
@@ -103,7 +102,7 @@ where
                 .collect::<Vec<_>>();
 
             if config.load_balance_hosts == LoadBalanceHosts::Random {
-                addrs.shuffle(&mut rand::rng());
+                shuffle(&mut addrs);
             }
 
             let mut last_err = None;
@@ -226,4 +225,18 @@ where
     });
 
     Ok((client, connection))
+}
+
+/// `load_balance_hosts=random` ordering without `rand`.
+/// Host order is load spreading, not a security value, so it draws from std's randomly keyed
+/// SipHash (`RandomState`, OS-seeded keys) rather than a CSPRNG; Fisher-Yates over that stream.
+fn shuffle<T>(items: &mut [T]) {
+    use std::hash::{BuildHasher, Hasher};
+    let state = std::collections::hash_map::RandomState::new();
+    for i in (1..items.len()).rev() {
+        let mut hasher = state.build_hasher();
+        hasher.write_usize(i);
+        let j = (hasher.finish() % (i as u64 + 1)) as usize;
+        items.swap(i, j);
+    }
 }

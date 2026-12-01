@@ -8,6 +8,7 @@ use bytes::BytesMut;
 use fallible_iterator::FallibleIterator;
 use futures_channel::mpsc;
 use futures_util::{Sink, SinkExt, Stream, TryStreamExt};
+#[cfg(feature = "software-crypto")]
 use postgres_protocol::authentication;
 use postgres_protocol::authentication::sasl;
 use postgres_protocol::authentication::sasl::ScramSha256;
@@ -187,15 +188,27 @@ where
                         .into(),
                 ));
             }
-            can_skip_channel_binding(config)?;
+            // Without `software-crypto` there is no MD5 implementation: refuse before any response.
+            #[cfg(not(feature = "software-crypto"))]
+            {
+                let _ = (body, user);
+                return Err(Error::authentication(
+                    "MD5 password authentication is refused: the software MD5 implementation is not built"
+                        .into(),
+                ));
+            }
+            #[cfg(feature = "software-crypto")]
+            {
+                can_skip_channel_binding(config)?;
 
-            let pass = config
-                .password
-                .as_ref()
-                .ok_or_else(|| Error::config("password missing".into()))?;
+                let pass = config
+                    .password
+                    .as_ref()
+                    .ok_or_else(|| Error::config("password missing".into()))?;
 
-            let output = authentication::md5_hash(user.as_bytes(), pass, body.salt());
-            authenticate_password(stream, output.as_bytes()).await?;
+                let output = authentication::md5_hash(user.as_bytes(), pass, body.salt());
+                authenticate_password(stream, output.as_bytes()).await?;
+            }
         }
         Some(Message::AuthenticationSasl(body)) => {
             authenticate_sasl(stream, body, config).await?;
@@ -301,7 +314,15 @@ where
     let mut scram = match &config.scram_crypto {
         Some(crypto) => ScramSha256::new_with_crypto(password, channel_binding, crypto.0.clone())
             .map_err(|e| Error::authentication(e.into()))?,
+        #[cfg(feature = "software-crypto")]
         None => ScramSha256::new(password, channel_binding),
+        #[cfg(not(feature = "software-crypto"))]
+        None => {
+            return Err(Error::authentication(
+                "SCRAM authentication requires a crypto provider: select one with Config::scram_crypto_provider"
+                    .into(),
+            ));
+        }
     };
 
     let mut buf = BytesMut::new();

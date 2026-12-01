@@ -3,8 +3,11 @@
 use base64::Engine;
 use base64::display::Base64Display;
 use base64::engine::general_purpose::STANDARD;
+#[cfg(feature = "software-crypto")]
 use hmac::{Hmac, KeyInit, Mac};
+#[cfg(feature = "software-crypto")]
 use rand::{self, RngExt};
+#[cfg(feature = "software-crypto")]
 use sha2::{Digest, Sha256};
 use std::fmt::{self, Write};
 use std::io;
@@ -45,6 +48,7 @@ fn normalize(pass: &[u8]) -> Vec<u8> {
     }
 }
 
+#[cfg(feature = "software-crypto")]
 pub(crate) fn hi(str: &[u8], salt: &[u8], i: u32) -> [u8; 32] {
     let mut hmac =
         Hmac::<Sha256>::new_from_slice(str).expect("HMAC is able to accept all key sizes");
@@ -103,10 +107,13 @@ pub trait ScramCryptoProvider: Send + Sync + fmt::Debug {
     }
 }
 
-/// The built-in provider: RustCrypto `sha2`/`hmac` and `rand`.
+/// The built-in provider: RustCrypto `sha2`/`hmac` and `rand`. Built only with the
+/// `software-crypto` feature.
+#[cfg(feature = "software-crypto")]
 #[derive(Debug)]
 struct DefaultCrypto;
 
+#[cfg(feature = "software-crypto")]
 impl ScramCryptoProvider for DefaultCrypto {
     fn fill_random(&self, out: &mut [u8]) -> io::Result<()> {
         rand::rng().fill(out);
@@ -126,6 +133,45 @@ impl ScramCryptoProvider for DefaultCrypto {
 
     fn pbkdf2_sha256(&self, password: &[u8], salt: &[u8], iterations: u32) -> io::Result<[u8; 32]> {
         Ok(hi(password, salt, iterations))
+    }
+}
+
+/// Without `software-crypto` there is no built-in implementation: an exchange that was not given a
+/// provider refuses every operation instead of falling back.
+#[cfg(not(feature = "software-crypto"))]
+#[derive(Debug)]
+struct NoCrypto;
+
+#[cfg(not(feature = "software-crypto"))]
+impl NoCrypto {
+    fn refuse<T>() -> io::Result<T> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "SCRAM authentication requires a crypto provider: the software implementation is not built",
+        ))
+    }
+}
+
+#[cfg(not(feature = "software-crypto"))]
+impl ScramCryptoProvider for NoCrypto {
+    fn fill_random(&self, _: &mut [u8]) -> io::Result<()> {
+        Self::refuse()
+    }
+
+    fn sha256(&self, _: &[u8]) -> io::Result<[u8; 32]> {
+        Self::refuse()
+    }
+
+    fn hmac_sha256(&self, _: &[u8], _: &[u8]) -> io::Result<[u8; 32]> {
+        Self::refuse()
+    }
+
+    fn pbkdf2_sha256(&self, _: &[u8], _: &[u8], _: u32) -> io::Result<[u8; 32]> {
+        Self::refuse()
+    }
+
+    fn constant_time_eq(&self, _: &[u8], _: &[u8]) -> bool {
+        false
     }
 }
 
@@ -207,6 +253,9 @@ pub struct ScramSha256 {
 
 impl ScramSha256 {
     /// Constructs a new instance which will use the provided password for authentication.
+    ///
+    /// Requires the `software-crypto` feature; otherwise use [`ScramSha256::new_with_crypto`].
+    #[cfg(feature = "software-crypto")]
     pub fn new(password: &[u8], channel_binding: ChannelBinding) -> ScramSha256 {
         // rand 0.5's ThreadRng is cryptographically secure
         let mut rng = rand::rng();
@@ -245,7 +294,10 @@ impl ScramSha256 {
 
     fn new_inner(password: &[u8], channel_binding: ChannelBinding, nonce: String) -> ScramSha256 {
         ScramSha256 {
+            #[cfg(feature = "software-crypto")]
             crypto: Arc::new(DefaultCrypto),
+            #[cfg(not(feature = "software-crypto"))]
+            crypto: Arc::new(NoCrypto),
             message: format!("{}n=,r={}", channel_binding.gs2_header(), nonce),
             state: State::Update {
                 nonce,
@@ -529,7 +581,7 @@ enum ServerFinalMessage<'a> {
     Verifier(&'a str),
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "software-crypto"))]
 mod test {
     use super::*;
 
