@@ -22,10 +22,12 @@ harness = false
 all-features = true
 
 [features]
-default = ["runtime"]
+default = ["runtime", "aws-lc-fips"]
 runtime = ["tokio/net", "tokio/time"]
+# Default SCRAM-SHA-256 provider backed by AWS-LC FIPS when `software-crypto` is off.
+aws-lc-fips = ["postgres-protocol/aws-lc-fips"]
 # The built-in SCRAM and MD5 implementations (postgres-protocol's software-crypto). Without it a
-# connection needs Config::scram_crypto_provider for SCRAM and MD5 is refused.
+# connection uses `Config::scram_crypto_provider` (or `aws-lc-fips` if enabled) and MD5 is refused.
 software-crypto = ["postgres-protocol/software-crypto"]
 
 array-impls = ["postgres-types/array-impls"]
@@ -64,8 +66,8 @@ parking_lot = "0.12"
 percent-encoding = "2.0"
 pin-project-lite = "0.2.11"
 phf = "0.13"
-postgres-protocol = { version = "0.6.12", path = "../postgres-protocol" }
-postgres-types = { version = "0.2.14", path = "../postgres-types" }
+postgres-protocol = "0.6.12"
+postgres-types = "0.2.14"
 tokio = { version = "1.27", features = ["io-util"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 whoami = "2.0.1"

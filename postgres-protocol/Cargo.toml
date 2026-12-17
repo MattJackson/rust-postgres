@@ -10,13 +10,17 @@ readme = "../README.md"
 rust-version = "1.85"
 
 [features]
-default = []
+default = ["aws-lc-fips"]
+# Use AWS-LC FIPS 4.2.0 (`aws-lc-fips-sys`) as the default SCRAM-SHA-256 provider when
+# `software-crypto` is off.
+aws-lc-fips = ["dep:aws-lc-fips-sys"]
 js = ["getrandom/wasm_js"]
 # The built-in RustCrypto SCRAM, MD5 and password-hashing implementations. Without it SCRAM needs
 # a ScramCryptoProvider (ScramSha256::new_with_crypto) and there is no MD5.
 software-crypto = ["dep:hmac", "dep:md-5", "dep:rand", "dep:sha2"]
 
 [dependencies]
+aws-lc-fips-sys = { version = "=0.14.4", optional = true }
 base64 = "0.22"
 byteorder = "1.0"
 bytes = "1.11"

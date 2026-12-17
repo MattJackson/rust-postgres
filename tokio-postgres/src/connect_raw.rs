@@ -184,7 +184,7 @@ where
         Some(Message::AuthenticationMd5Password(body)) => {
             if config.scram_crypto.is_some() {
                 return Err(Error::authentication(
-                    "MD5 password authentication is refused when a SCRAM crypto provider is set"
+                    "MD5 password authentication is forbidden when a SCRAM crypto provider is set"
                         .into(),
                 ));
             }
@@ -193,7 +193,7 @@ where
             {
                 let _ = (body, user);
                 return Err(Error::authentication(
-                    "MD5 password authentication is refused: the software MD5 implementation is not built"
+                    "MD5 password authentication is forbidden: the software MD5 implementation is not built"
                         .into(),
                 ));
             }
@@ -316,7 +316,10 @@ where
             .map_err(|e| Error::authentication(e.into()))?,
         #[cfg(feature = "software-crypto")]
         None => ScramSha256::new(password, channel_binding),
-        #[cfg(not(feature = "software-crypto"))]
+        #[cfg(all(not(feature = "software-crypto"), feature = "aws-lc-fips"))]
+        None => ScramSha256::new_with_crypto(password, channel_binding, sasl::module_provider())
+            .map_err(|e| Error::authentication(e.into()))?,
+        #[cfg(not(any(feature = "software-crypto", feature = "aws-lc-fips")))]
         None => {
             return Err(Error::authentication(
                 "SCRAM authentication requires a crypto provider: select one with Config::scram_crypto_provider"
@@ -447,7 +450,7 @@ mod test {
             std::error::Error::source(&error)
                 .unwrap()
                 .to_string()
-                .contains("MD5 password authentication is refused")
+                .contains("MD5 password authentication is forbidden")
         );
 
         // No password message was sent.

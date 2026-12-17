@@ -136,13 +136,13 @@ impl ScramCryptoProvider for DefaultCrypto {
     }
 }
 
-/// Without `software-crypto` there is no built-in implementation: an exchange that was not given a
-/// provider refuses every operation instead of falling back.
-#[cfg(not(feature = "software-crypto"))]
+/// Without `software-crypto` or `aws-lc-fips` there is no built-in implementation: an exchange
+/// that was not given a provider refuses every operation instead of falling back.
+#[cfg(all(not(feature = "software-crypto"), not(feature = "aws-lc-fips")))]
 #[derive(Debug)]
 struct NoCrypto;
 
-#[cfg(not(feature = "software-crypto"))]
+#[cfg(all(not(feature = "software-crypto"), not(feature = "aws-lc-fips")))]
 impl NoCrypto {
     fn refuse<T>() -> io::Result<T> {
         Err(io::Error::new(
@@ -152,7 +152,7 @@ impl NoCrypto {
     }
 }
 
-#[cfg(not(feature = "software-crypto"))]
+#[cfg(all(not(feature = "software-crypto"), not(feature = "aws-lc-fips")))]
 impl ScramCryptoProvider for NoCrypto {
     fn fill_random(&self, _: &mut [u8]) -> io::Result<()> {
         Self::refuse()
@@ -173,6 +173,182 @@ impl ScramCryptoProvider for NoCrypto {
     fn constant_time_eq(&self, _: &[u8], _: &[u8]) -> bool {
         false
     }
+}
+
+/// Default SCRAM-SHA-256 provider backed by the AWS-LC FIPS cryptographic module.
+///
+/// Runs the module self-test once per process, requires active FIPS mode and checks the
+/// thread-local FIPS service indicator around every operation. Non-approved parameters or
+/// module failures abort authentication without fallback.
+#[cfg(feature = "aws-lc-fips")]
+#[derive(Debug)]
+struct ModuleScram;
+
+#[cfg(feature = "aws-lc-fips")]
+impl ModuleScram {
+    const MIN_HMAC_KEY_BYTES: usize = 14;
+    const MAX_HMAC_KEY_BYTES: usize = 65_536;
+    const MIN_PBKDF2_PASSWORD_BYTES: usize = 14;
+    const MIN_PBKDF2_SALT_BYTES: usize = 16;
+    const MIN_PBKDF2_ITERATIONS: u32 = 1_000;
+
+    fn refused() -> io::Error {
+        io::Error::other(
+            "SCRAM-SHA-256: the FIPS module refused the operation (self-test, approved mode or an \
+             approved-parameter floor)",
+        )
+    }
+
+    fn activate() -> io::Result<()> {
+        static SELF_TEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // SAFETY: no-argument module entry point that runs the known-answer self-tests.
+        let passed =
+            *SELF_TEST.get_or_init(|| unsafe { aws_lc_fips_sys::BORINGSSL_self_test() } == 1);
+        // SAFETY: no-argument module accessor reporting whether FIPS mode is active.
+        if !passed || unsafe { aws_lc_fips_sys::FIPS_mode() } != 1 {
+            return Err(Self::refused());
+        }
+        Ok(())
+    }
+
+    fn approved_service<T>(op: impl FnOnce() -> T) -> io::Result<T> {
+        Self::activate()?;
+        // SAFETY: thread-local FIPS service indicator accessors.
+        let before = unsafe { aws_lc_fips_sys::FIPS_service_indicator_before_call() };
+        let result = op();
+        // SAFETY: paired thread-local FIPS service indicator accessor.
+        let after = unsafe { aws_lc_fips_sys::FIPS_service_indicator_after_call() };
+        if before == after {
+            Err(Self::refused())
+        } else {
+            Ok(result)
+        }
+    }
+}
+
+#[cfg(feature = "aws-lc-fips")]
+impl ScramCryptoProvider for ModuleScram {
+    fn fill_random(&self, out: &mut [u8]) -> io::Result<()> {
+        Self::activate()?;
+        if out.is_empty() {
+            return Ok(());
+        }
+        let status = Self::approved_service(|| {
+            // SAFETY: `out` is valid for writes of `out.len()` bytes.
+            unsafe { aws_lc_fips_sys::RAND_bytes(out.as_mut_ptr(), out.len()) }
+        })?;
+        if status != 1 {
+            out.fill(0);
+            std::hint::black_box(out);
+            return Err(Self::refused());
+        }
+        Ok(())
+    }
+
+    fn sha256(&self, data: &[u8]) -> io::Result<[u8; 32]> {
+        let mut out = [0u8; 32];
+        let mut out_len: std::os::raw::c_uint = 0;
+        let status = Self::approved_service(|| {
+            // SAFETY: `data` is valid for reads of `data.len()` bytes; `out` is 32 writable bytes
+            // (SHA-256 digest size); `EVP_sha256()` returns the static module digest descriptor.
+            unsafe {
+                aws_lc_fips_sys::EVP_Digest(
+                    data.as_ptr().cast(),
+                    data.len(),
+                    out.as_mut_ptr(),
+                    &mut out_len,
+                    aws_lc_fips_sys::EVP_sha256(),
+                    std::ptr::null_mut(),
+                )
+            }
+        })?;
+        if status != 1 || out_len != 32 {
+            return Err(Self::refused());
+        }
+        Ok(out)
+    }
+
+    fn hmac_sha256(&self, key: &[u8], data: &[u8]) -> io::Result<[u8; 32]> {
+        if !(Self::MIN_HMAC_KEY_BYTES..=Self::MAX_HMAC_KEY_BYTES).contains(&key.len()) {
+            return Err(Self::refused());
+        }
+        let mut out = [0u8; 32];
+        let mut out_len: std::os::raw::c_uint = 0;
+        let ptr = Self::approved_service(|| {
+            // SAFETY: `key` and `data` are valid for reads of their lengths; `out` has 32 writable
+            // bytes (HMAC-SHA-256 tag size); `EVP_sha256()` is the static module digest descriptor.
+            unsafe {
+                aws_lc_fips_sys::HMAC(
+                    aws_lc_fips_sys::EVP_sha256(),
+                    key.as_ptr().cast(),
+                    key.len(),
+                    data.as_ptr(),
+                    data.len(),
+                    out.as_mut_ptr(),
+                    &mut out_len,
+                )
+            }
+        })?;
+        if ptr.is_null() || out_len != 32 {
+            return Err(Self::refused());
+        }
+        Ok(out)
+    }
+
+    fn pbkdf2_sha256(&self, password: &[u8], salt: &[u8], iterations: u32) -> io::Result<[u8; 32]> {
+        if password.len() < Self::MIN_PBKDF2_PASSWORD_BYTES
+            || salt.len() < Self::MIN_PBKDF2_SALT_BYTES
+            || iterations < Self::MIN_PBKDF2_ITERATIONS
+        {
+            return Err(Self::refused());
+        }
+        let mut out = [0u8; 32];
+        let status = Self::approved_service(|| {
+            // SAFETY: `password` and `salt` are valid for reads of their lengths; `out` is 32
+            // writable bytes; `EVP_sha256()` is the static module digest descriptor.
+            unsafe {
+                aws_lc_fips_sys::PKCS5_PBKDF2_HMAC(
+                    password.as_ptr().cast(),
+                    password.len(),
+                    salt.as_ptr(),
+                    salt.len(),
+                    iterations,
+                    aws_lc_fips_sys::EVP_sha256(),
+                    out.len(),
+                    out.as_mut_ptr(),
+                )
+            }
+        })?;
+        if status != 1 {
+            out.fill(0);
+            std::hint::black_box(&mut out);
+            return Err(Self::refused());
+        }
+        Ok(out)
+    }
+
+    fn constant_time_eq(&self, expected: &[u8], received: &[u8]) -> bool {
+        if expected.len() != received.len() {
+            return false;
+        }
+        if expected.is_empty() {
+            return true;
+        }
+        // SAFETY: both slices have equal non-zero length `expected.len()`.
+        unsafe {
+            aws_lc_fips_sys::CRYPTO_memcmp(
+                expected.as_ptr().cast(),
+                received.as_ptr().cast(),
+                expected.len(),
+            ) == 0
+        }
+    }
+}
+
+/// Returns the FIPS module SCRAM-SHA-256 provider used when no explicit provider is selected.
+#[cfg(feature = "aws-lc-fips")]
+pub fn module_provider() -> Arc<dyn ScramCryptoProvider> {
+    Arc::new(ModuleScram)
 }
 
 enum ChannelBindingInner {
@@ -296,7 +472,9 @@ impl ScramSha256 {
         ScramSha256 {
             #[cfg(feature = "software-crypto")]
             crypto: Arc::new(DefaultCrypto),
-            #[cfg(not(feature = "software-crypto"))]
+            #[cfg(all(not(feature = "software-crypto"), feature = "aws-lc-fips"))]
+            crypto: module_provider(),
+            #[cfg(all(not(feature = "software-crypto"), not(feature = "aws-lc-fips")))]
             crypto: Arc::new(NoCrypto),
             message: format!("{}n=,r={}", channel_binding.gs2_header(), nonce),
             state: State::Update {
